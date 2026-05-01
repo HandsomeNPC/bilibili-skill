@@ -1,36 +1,30 @@
-"""Shared utility functions for the Bilibili All-in-One skill."""
+"""Shared utility functions for the Bilibili All-in-One skill.
+
+All API calls are delegated to the bilibili-api-python library.
+This module only retains pure helper functions (URL parsing, formatting,
+filename sanitization, etc.) and a few constant lookup tables that map
+human-friendly keys (e.g. quality names, category names) to the numeric
+identifiers used by Bilibili.
+"""
 
 import re
 import os
-import json
-import time
-import hashlib
 from typing import Optional, Dict, Any
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 
 
-# Bilibili API endpoints
-API_BASE = "https://api.bilibili.com"
-API_HOT = f"{API_BASE}/x/web-interface/popular"
-API_TRENDING = f"{API_BASE}/x/web-interface/popular/series/list"
-API_WEEKLY = f"{API_BASE}/x/web-interface/popular/series/one"
-API_RANK = f"{API_BASE}/x/web-interface/ranking/v2"
-API_VIDEO_INFO = f"{API_BASE}/x/web-interface/view"
-API_VIDEO_DETAIL = f"{API_BASE}/x/web-interface/view/detail"
-API_PLAY_URL = f"{API_BASE}/x/player/playurl"
-API_DANMAKU = f"{API_BASE}/x/v1/dm/list.so"
-API_SUBTITLE = f"{API_BASE}/x/player/v2"
-API_STAT = f"{API_BASE}/x/relation/stat"
-API_SEARCH = f"{API_BASE}/x/web-interface/search/type"
-
-# Video quality mapping
+# Video quality mapping (human label -> Bilibili `qn` value)
 QUALITY_MAP = {
     "360p": 16,
     "480p": 32,
     "720p": 64,
     "1080p": 80,
     "1080p+": 112,
+    "1080p60": 116,
     "4k": 120,
+    "hdr": 125,
+    "dolby": 126,
+    "8k": 127,
 }
 
 # Category TID mapping
@@ -181,35 +175,17 @@ def sanitize_filename(filename: str) -> str:
     return sanitized or "untitled"
 
 
-def generate_wbi_sign(params: Dict[str, Any], img_key: str, sub_key: str) -> Dict[str, Any]:
-    """Generate WBI signature for Bilibili API requests.
+def generate_wbi_sign(*args, **kwargs):
+    """Deprecated.
 
-    Args:
-        params: Request parameters.
-        img_key: WBI img key.
-        sub_key: WBI sub key.
-
-    Returns:
-        Parameters dict with wts and w_rid added.
+    WBI signing is now handled internally by bilibili-api-python. This stub
+    raises to flag any stale call site; remove the call and rely on the
+    library instead.
     """
-    mixin_key_enc_tab = [
-        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
-        27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
-        37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-    ]
-
-    raw_key = img_key + sub_key
-    mixin_key = "".join(raw_key[i] for i in mixin_key_enc_tab)[:32]
-
-    params["wts"] = int(time.time())
-    # Sort parameters
-    sorted_params = dict(sorted(params.items()))
-    query = "&".join(f"{k}={v}" for k, v in sorted_params.items())
-    wbi_sign = hashlib.md5((query + mixin_key).encode()).hexdigest()
-    params["w_rid"] = wbi_sign
-
-    return params
+    raise NotImplementedError(
+        "generate_wbi_sign is deprecated — WBI signing is handled by "
+        "bilibili-api-python internally."
+    )
 
 
 def parse_video_url(url: str) -> Dict[str, Any]:
@@ -222,9 +198,9 @@ def parse_video_url(url: str) -> Dict[str, Any]:
         Dict with 'platform' and 'id' keys.
     """
     parsed = urlparse(url)
+    host = parsed.hostname or ""
 
-    # Bilibili
-    if "bilibili.com" in parsed.hostname or "b23.tv" in parsed.hostname:
+    if "bilibili.com" in host or "b23.tv" in host:
         bvid = extract_bvid(url)
         aid = extract_aid(url)
         return {
@@ -235,3 +211,84 @@ def parse_video_url(url: str) -> Dict[str, Any]:
         }
 
     return {"platform": "unknown", "url": url}
+
+
+def resolve_video(url_or_bvid: str, credential=None):
+    """Resolve a URL / BV / av into a bilibili_api.video.Video instance.
+
+    Imported lazily so modules that don't need bilibili-api (e.g. plain
+    subtitle format conversion) can be loaded without requiring the library.
+
+    Args:
+        url_or_bvid: Bilibili video URL, BV number, or av number.
+        credential: Optional bilibili_api.Credential.
+
+    Returns:
+        bilibili_api.video.Video instance.
+
+    Raises:
+        ValueError: If the input cannot be parsed into a BV/AV id.
+    """
+    from bilibili_api.video import Video
+
+    bvid = extract_bvid(url_or_bvid)
+    if bvid:
+        return Video(bvid=bvid, credential=credential)
+    aid = extract_aid(url_or_bvid)
+    if aid:
+        return Video(aid=aid, credential=credential)
+    raise ValueError(f"Cannot resolve bvid/aid from: {url_or_bvid!r}")
+
+
+def resolve_oid_and_type(url_or_id: str, resource_type: str = "video"):
+    """Resolve a URL/BV/av/raw id + resource_type string into (oid, CommentResourceType).
+
+    For video resources the oid is the aid. For non-video resources the caller
+    must already provide a numeric oid.
+
+    Args:
+        url_or_id: Either a video URL/BV/av, or a raw numeric oid string/int for
+            non-video resource types.
+        resource_type: One of 'video', 'article', 'dynamic', 'dynamic_draw',
+            'audio', 'audio_list', 'cheese', 'manga'.
+
+    Returns:
+        (oid: int, type_: CommentResourceType)
+    """
+    from bilibili_api.comment import CommentResourceType
+    from bilibili_api.video import Video
+
+    type_map = {
+        "video": CommentResourceType.VIDEO,
+        "article": CommentResourceType.ARTICLE,
+        "dynamic": CommentResourceType.DYNAMIC,
+        "dynamic_draw": CommentResourceType.DYNAMIC_DRAW,
+        "audio": CommentResourceType.AUDIO,
+        "audio_list": CommentResourceType.AUDIO_LIST,
+        "cheese": CommentResourceType.CHEESE,
+        "manga": CommentResourceType.MANGA,
+    }
+    rtype = type_map.get(resource_type.lower())
+    if rtype is None:
+        raise ValueError(f"Unknown resource_type: {resource_type}")
+
+    if rtype == CommentResourceType.VIDEO:
+        bvid = extract_bvid(str(url_or_id))
+        aid = extract_aid(str(url_or_id))
+        if aid is None and bvid is None:
+            # Maybe it's already a raw aid string / int
+            try:
+                return int(url_or_id), rtype
+            except (TypeError, ValueError):
+                raise ValueError(f"Cannot resolve video aid from: {url_or_id!r}")
+        if aid is None:
+            aid = Video(bvid=bvid).get_aid()
+        return int(aid), rtype
+
+    # Non-video: expect a numeric oid
+    try:
+        return int(url_or_id), rtype
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"resource_type={resource_type} requires a numeric oid; got {url_or_id!r}"
+        )

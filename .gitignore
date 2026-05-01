@@ -39,3 +39,7 @@ subtitles/
 *.ape
 *.opus
 .idea
+.venv/
+venv/
+.claude/
+plan-*.md

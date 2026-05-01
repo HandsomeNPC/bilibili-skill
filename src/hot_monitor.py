@@ -1,241 +1,141 @@
-"""Bilibili hot/trending video monitoring module."""
+"""Hot/trending video monitor (powered by bilibili-api-python)."""
 
-import asyncio
-from typing import Optional, Dict, Any, List
-
-import httpx
+import inspect
+from typing import Any, Dict, Optional
 
 from .auth import BilibiliAuth
-from .utils import (
-    API_HOT,
-    API_TRENDING,
-    API_WEEKLY,
-    API_RANK,
-    CATEGORY_TID,
-    DEFAULT_HEADERS,
-    format_number,
-    format_duration,
-)
+from .utils import CATEGORY_TID
+
+
+_RANK_TYPE_NAME_MAP = {
+    "all": "All",
+    "anime": "Bangumi",
+    "guochuang": "Guochuang",
+    "documentary": "Documentary",
+    "douga": "Douga",
+    "music": "Music",
+    "dance": "Dance",
+    "game": "Game",
+    "knowledge": "Knowledge",
+    "tech": "Technology",
+    "sports": "Sports",
+    "car": "Car",
+    "life": "Life",
+    "food": "Food",
+    "animal": "Animal",
+    "kichiku": "Kichiku",
+    "fashion": "Fashion",
+    "ent": "Ent",
+    "entertainment": "Ent",
+    "cinephile": "Cinephile",
+    "movie": "Movie",
+    "tv": "TV",
+    "variety": "Variety",
+    "original": "Original",
+    "rookie": "Rookie",
+}
 
 
 class HotMonitor:
-    """Monitor Bilibili hot and trending videos.
-
-    Provides access to popular videos, trending topics, weekly must-watch lists,
-    and category-specific rankings.
-    """
+    """Wraps `bilibili_api.hot` and `bilibili_api.rank`."""
 
     def __init__(self, auth: Optional[BilibiliAuth] = None):
-        """Initialize HotMonitor.
-
-        Args:
-            auth: Optional BilibiliAuth instance for authenticated requests.
-        """
         self.auth = auth
 
-    def _get_client(self) -> httpx.AsyncClient:
-        """Get an HTTP client, using auth if available."""
-        if self.auth:
-            return self.auth.get_client()
-        return httpx.AsyncClient(
-            headers=DEFAULT_HEADERS,
-            timeout=30.0,
-            follow_redirects=True,
-        )
+    def _cred(self):
+        return self.auth.to_credential() if self.auth else None
 
     async def get_hot(self, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
-        """Get popular/hot videos from Bilibili.
+        try:
+            from bilibili_api import hot as hot_api
 
-        Args:
-            page: Page number (1-indexed).
-            page_size: Number of results per page.
+            data = await hot_api.get_hot_videos(pn=page, ps=page_size)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": str(e)}
 
-        Returns:
-            Dict containing list of hot videos and pagination info.
-        """
-        async with self._get_client() as client:
-            resp = await client.get(
-                API_HOT,
-                params={"pn": page, "ps": page_size},
-            )
-            data = resp.json()
-
-        if data.get("code") != 0:
-            return {"success": False, "message": data.get("message", "API error")}
-
-        videos = []
-        for item in data.get("data", {}).get("list", []):
-            videos.append(self._parse_video(item))
-
+        items = data.get("list", []) if isinstance(data, dict) else []
         return {
             "success": True,
-            "videos": videos,
             "page": page,
-            "has_more": bool(data.get("data", {}).get("no_more") is False),
+            "page_size": page_size,
+            "count": len(items),
+            "has_more": not data.get("no_more", True) if isinstance(data, dict) else False,
+            "videos": items,
         }
 
     async def get_trending(self, limit: int = 20) -> Dict[str, Any]:
-        """Get trending series/topics list.
+        try:
+            from bilibili_api import hot as hot_api
 
-        Args:
-            limit: Maximum number of results.
+            data = await hot_api.get_hot_buzzwords(page_num=1, page_size=limit)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": str(e)}
 
-        Returns:
-            Dict containing list of trending series.
-        """
-        async with self._get_client() as client:
-            resp = await client.get(API_TRENDING)
-            data = resp.json()
-
-        if data.get("code") != 0:
-            return {"success": False, "message": data.get("message", "API error")}
-
-        series_list = []
-        for item in data.get("data", {}).get("list", [])[:limit]:
-            series_list.append({
-                "number": item.get("number"),
-                "subject": item.get("subject"),
-                "status": item.get("status"),
-                "name": item.get("name"),
-            })
-
-        return {"success": True, "series": series_list}
-
-    async def get_weekly(self, number: Optional[int] = None) -> Dict[str, Any]:
-        """Get weekly must-watch video list.
-
-        Args:
-            number: Specific week number. If None, gets the latest week.
-
-        Returns:
-            Dict containing the weekly video list.
-        """
-        params = {}
-        if number is not None:
-            params["number"] = number
-
-        async with self._get_client() as client:
-            resp = await client.get(API_WEEKLY, params=params)
-            data = resp.json()
-
-        if data.get("code") != 0:
-            return {"success": False, "message": data.get("message", "API error")}
-
-        config = data.get("data", {}).get("config", {})
-        videos = []
-        for item in data.get("data", {}).get("list", []):
-            videos.append(self._parse_video(item))
-
+        items = []
+        if isinstance(data, dict):
+            items = data.get("list") or data.get("buzzwords") or []
         return {
             "success": True,
-            "week_number": config.get("number"),
-            "subject": config.get("subject"),
-            "label": config.get("label"),
+            "count": len(items[:limit]),
+            "items": items[:limit],
+        }
+
+    async def get_weekly(self, number: Optional[int] = None) -> Dict[str, Any]:
+        try:
+            from bilibili_api import hot as hot_api
+
+            if number is None:
+                data = await hot_api.get_weekly_hot_videos_list()
+                items = data.get("list", []) if isinstance(data, dict) else []
+                return {
+                    "success": True,
+                    "count": len(items),
+                    "weeks": items,
+                }
+            data = await hot_api.get_weekly_hot_videos(week=number)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": str(e)}
+
+        videos = data.get("list", []) if isinstance(data, dict) else []
+        return {
+            "success": True,
+            "week": number,
+            "count": len(videos),
             "videos": videos,
         }
 
-    async def get_rank(
-        self,
-        category: str = "all",
-        limit: int = 20,
-    ) -> Dict[str, Any]:
-        """Get category ranking videos.
+    async def get_rank(self, category: str = "all", limit: int = 20) -> Dict[str, Any]:
+        try:
+            from bilibili_api import rank as rank_api
 
-        Args:
-            category: Category name (see CATEGORY_TID keys).
-            limit: Maximum number of results.
-
-        Returns:
-            Dict containing ranked video list.
-        """
-        tid = CATEGORY_TID.get(category, 0)
-
-        async with self._get_client() as client:
-            resp = await client.get(
-                API_RANK,
-                params={"rid": tid, "type": "all"},
-            )
-            data = resp.json()
-
-        if data.get("code") != 0:
-            return {"success": False, "message": data.get("message", "API error")}
+            cat_key = (category or "all").lower()
+            type_name = _RANK_TYPE_NAME_MAP.get(cat_key, "All")
+            rank_type = getattr(rank_api.RankType, type_name, rank_api.RankType.All)
+            data = await rank_api.get_rank(type_=rank_type)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": str(e)}
 
         videos = []
-        for item in data.get("data", {}).get("list", [])[:limit]:
-            video = self._parse_video(item)
-            video["score"] = item.get("score")
-            videos.append(video)
-
+        if isinstance(data, dict):
+            videos = data.get("list") or data.get("result") or []
         return {
             "success": True,
             "category": category,
-            "videos": videos,
+            "tid": CATEGORY_TID.get(cat_key, 0),
+            "count": len(videos[:limit]),
+            "videos": videos[:limit],
         }
 
     async def execute(self, action: str, **kwargs) -> Dict[str, Any]:
-        """Execute a hot monitor action.
-
-        Args:
-            action: Action name ('get_hot', 'get_trending', 'get_weekly', 'get_rank').
-            **kwargs: Additional parameters for the action.
-
-        Returns:
-            Action result dict.
-        """
         actions = {
             "get_hot": self.get_hot,
             "get_trending": self.get_trending,
             "get_weekly": self.get_weekly,
             "get_rank": self.get_rank,
         }
-
         handler = actions.get(action)
         if not handler:
             return {"success": False, "message": f"Unknown action: {action}"}
-
-        # Filter kwargs to only pass valid parameters
-        import inspect
         sig = inspect.signature(handler)
-        valid_params = {k: v for k, v in kwargs.items() if k in sig.parameters}
-
-        return await handler(**valid_params)
-
-    @staticmethod
-    def _parse_video(item: Dict[str, Any]) -> Dict[str, Any]:
-        """Parse a video item from API response.
-
-        Args:
-            item: Raw video data from API.
-
-        Returns:
-            Parsed video information dict.
-        """
-        stat = item.get("stat", {})
-        owner = item.get("owner", {})
-
-        return {
-            "bvid": item.get("bvid"),
-            "aid": item.get("aid"),
-            "title": item.get("title"),
-            "description": item.get("desc", ""),
-            "cover": item.get("pic"),
-            "duration": format_duration(item.get("duration", 0)),
-            "duration_seconds": item.get("duration", 0),
-            "author": {
-                "mid": owner.get("mid"),
-                "name": owner.get("name"),
-                "face": owner.get("face"),
-            },
-            "stats": {
-                "views": stat.get("view", 0),
-                "views_formatted": format_number(stat.get("view", 0)),
-                "danmaku": stat.get("danmaku", 0),
-                "likes": stat.get("like", 0),
-                "coins": stat.get("coin", 0),
-                "favorites": stat.get("favorite", 0),
-                "shares": stat.get("share", 0),
-                "comments": stat.get("reply", 0),
-            },
-            "url": f"https://www.bilibili.com/video/{item.get('bvid')}",
-            "publish_time": item.get("pubdate"),
-        }
+        valid = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return await handler(**valid)

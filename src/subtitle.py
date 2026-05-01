@@ -1,109 +1,93 @@
-"""Bilibili subtitle downloading and processing module."""
+"""Bilibili subtitle download / convert (powered by bilibili-api-python).
 
+Provides:
+- list           : enumerate all subtitle tracks for a video
+- download       : fetch a CC subtitle in srt/ass/vtt/txt/json. When no CC
+                   subtitle exists, falls back to (1) faster-whisper speech
+                   recognition (optional dep) and (2) danmaku-as-subtitle.
+- convert        : convert a local subtitle file between formats
+- merge          : concatenate multiple local subtitle files
+
+The CC payload returned by Bilibili is a JSON document with a `body` array
+of `{from, to, content}` entries — we render that into the requested format.
+"""
+
+import inspect
 import json
 import os
-import tempfile
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Optional
 
 import httpx
 
 from .auth import BilibiliAuth
 from .utils import (
-    API_VIDEO_INFO,
-    API_SUBTITLE,
     DEFAULT_HEADERS,
-    extract_bvid,
     ensure_dir,
+    resolve_video,
     sanitize_filename,
 )
 
 
 class SubtitleDownloader:
-    """Download and process subtitles from Bilibili videos.
+    """Wraps `bilibili_api.video.Video.get_subtitle` with format conversion."""
 
-    Supports multiple subtitle formats (SRT, ASS, VTT, TXT, JSON) and languages.
-    """
-
-    def __init__(self, auth: Optional[BilibiliAuth] = None, output_dir: str = "./subtitles",
-                 downloader=None, player=None):
-        """Initialize SubtitleDownloader.
-
-        Args:
-            auth: Optional BilibiliAuth instance for authenticated requests.
-            output_dir: Default output directory for subtitle files.
-            downloader: Optional BilibiliDownloader instance for audio download fallback.
-            player: Optional BilibiliPlayer instance for danmaku fallback.
-        """
+    def __init__(
+        self,
+        auth: Optional[BilibiliAuth] = None,
+        output_dir: str = "./subtitles",
+        downloader=None,
+        player=None,
+    ):
         self.auth = auth
         self.output_dir = output_dir
-        self.downloader = downloader
+        self.downloader = downloader  # optional injection
         self.player = player
 
-    def _get_client(self) -> httpx.AsyncClient:
-        """Get an HTTP client, using auth if available."""
-        if self.auth:
-            return self.auth.get_client()
-        return httpx.AsyncClient(
-            headers=DEFAULT_HEADERS,
-            timeout=30.0,
-            follow_redirects=True,
-        )
+    def _cred(self):
+        return self.auth.to_credential() if self.auth else None
 
-    async def list_subtitles(self, url: str) -> Dict[str, Any]:
-        """List available subtitles for a video.
+    async def _get_first_cid(self, video) -> Optional[int]:
+        try:
+            pages = await video.get_pages()
+            if pages:
+                return pages[0].get("cid")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
-        Args:
-            url: Bilibili video URL or BV number.
+    async def list(self, url: str) -> Dict[str, Any]:
+        try:
+            video = resolve_video(url, self._cred())
+            cid = await self._get_first_cid(video)
+            if cid is None:
+                return {"success": False, "message": "Cannot resolve video cid"}
+            sub = await video.get_subtitle(cid=cid)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if "sessdata" in msg.lower() or "Credential" in msg:
+                msg = (
+                    "Bilibili now requires login for the subtitle API. "
+                    "Log in via `login qr_start` + `qr_wait`, or set BILIBILI_SESSDATA."
+                )
+            return {"success": False, "message": msg}
 
-        Returns:
-            List of available subtitles with language info.
-        """
-        bvid = extract_bvid(url)
-        if not bvid:
-            return {"success": False, "message": f"Invalid URL or BV number: {url}"}
-
-        # Get video info to get cid
-        async with self._get_client() as client:
-            resp = await client.get(API_VIDEO_INFO, params={"bvid": bvid})
-            data = resp.json()
-
-        if data.get("code") != 0:
-            return {"success": False, "message": data.get("message", "API error")}
-
-        video = data["data"]
-        cid = video["pages"][0]["cid"]
-        title = video.get("title", bvid)
-
-        # Get subtitle info
-        async with self._get_client() as client:
-            resp = await client.get(
-                API_SUBTITLE,
-                params={"bvid": bvid, "cid": cid},
-            )
-            sub_data = resp.json()
-
-        if sub_data.get("code") != 0:
-            return {"success": False, "message": sub_data.get("message", "API error")}
-
-        subtitles_info = sub_data.get("data", {}).get("subtitle", {})
         subtitles = []
-        for sub in subtitles_info.get("subtitles", []):
-            subtitles.append({
-                "id": sub.get("id"),
-                "language": sub.get("lan"),
-                "language_name": sub.get("lan_doc"),
-                "url": sub.get("subtitle_url"),
-                "ai_type": sub.get("ai_type", 0),
-                "ai_status": sub.get("ai_status", 0),
-            })
-
+        if isinstance(sub, dict):
+            subtitles = (sub.get("subtitles") or sub.get("subtitle") or [])
         return {
             "success": True,
-            "bvid": bvid,
-            "title": title,
+            "bvid": video.get_bvid(),
             "cid": cid,
-            "subtitles": subtitles,
             "count": len(subtitles),
+            "subtitles": [
+                {
+                    "lan": s.get("lan"),
+                    "lan_doc": s.get("lan_doc"),
+                    "subtitle_url": s.get("subtitle_url"),
+                    "id": s.get("id"),
+                }
+                for s in subtitles
+            ],
         }
 
     async def download(
@@ -113,618 +97,298 @@ class SubtitleDownloader:
         format: str = "srt",
         output_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Download subtitles for a video.
-
-        Args:
-            url: Bilibili video URL or BV number.
-            language: Subtitle language code (e.g., 'zh-CN', 'en', 'ja').
-            format: Output format ('srt', 'ass', 'vtt', 'txt', 'json').
-            output_dir: Output directory.
-
-        Returns:
-            Download result with file path.
-        """
-        out_dir = ensure_dir(output_dir or self.output_dir)
-
-        # List available subtitles
-        sub_list = await self.list_subtitles(url)
-        if not sub_list.get("success"):
-            return sub_list
-
-        # Find matching subtitle
-        target_sub = None
-        for sub in sub_list.get("subtitles", []):
-            if sub["language"] == language or sub["language"].startswith(language.split("-")[0]):
-                target_sub = sub
-                break
-
-        if not target_sub:
-            available = [s["language"] for s in sub_list.get("subtitles", [])]
-            # Fallback: try speech recognition, then danmaku
-            if not available:
-                return await self._fallback_get_text(
-                    url=url,
-                    bvid=sub_list.get("bvid", ""),
-                    title=sub_list.get("title", ""),
-                    format=format,
-                    output_dir=out_dir,
+        try:
+            video = resolve_video(url, self._cred())
+            info = await video.get_info()
+            cid = await self._get_first_cid(video)
+            if cid is None:
+                return {"success": False, "message": "Cannot resolve video cid"}
+            sub_meta = await video.get_subtitle(cid=cid)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if "sessdata" in msg.lower() or "Credential" in msg:
+                msg = (
+                    "Bilibili now requires login for the subtitle API. "
+                    "Log in via `login qr_start` + `qr_wait`, or set BILIBILI_SESSDATA."
                 )
+            return {"success": False, "message": msg}
+
+        out = ensure_dir(output_dir or self.output_dir)
+        title = info.get("title", "video") if isinstance(info, dict) else "video"
+        base = sanitize_filename(title)
+
+        subtitles = []
+        if isinstance(sub_meta, dict):
+            subtitles = sub_meta.get("subtitles") or sub_meta.get("subtitle") or []
+
+        chosen = None
+        for s in subtitles:
+            if (s.get("lan") or "").lower().startswith(language.lower().split("-")[0]):
+                chosen = s
+                break
+        if chosen is None and subtitles:
+            chosen = subtitles[0]
+
+        if chosen is not None:
+            sub_url = chosen.get("subtitle_url") or ""
+            if sub_url.startswith("//"):
+                sub_url = "https:" + sub_url
+            try:
+                async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=30.0) as client:
+                    resp = await client.get(sub_url)
+                    resp.raise_for_status()
+                    payload = resp.json()
+            except Exception as e:  # noqa: BLE001
+                return {"success": False, "message": f"Fetch CC failed: {e}"}
+
+            entries = payload.get("body", []) if isinstance(payload, dict) else []
+            ext = format.lower()
+            filename = f"{base}.{chosen.get('lan') or language}.{ext}"
+            dest = os.path.join(out, sanitize_filename(filename))
+            _write_subtitle(entries, dest, ext)
             return {
-                "success": False,
-                "message": f"Subtitle for language '{language}' not found. Available: {available}",
+                "success": True,
+                "source": "cc",
+                "language": chosen.get("lan"),
+                "filepath": dest,
+                "entries": len(entries),
             }
 
-        # Download subtitle JSON
-        sub_url = target_sub["url"]
-        if sub_url.startswith("//"):
-            sub_url = "https:" + sub_url
-
-        async with self._get_client() as client:
-            resp = await client.get(sub_url)
-            sub_data = resp.json()
-
-        # Convert and save
-        title = sanitize_filename(sub_list.get("title", "subtitle"))
-        filename = f"{title}_{language}.{format}"
-        filepath = os.path.join(out_dir, filename)
-
-        body = sub_data.get("body", [])
-
-        converters = {
-            "srt": self._to_srt,
-            "ass": self._to_ass,
-            "vtt": self._to_vtt,
-            "txt": self._to_txt,
-            "json": self._to_json,
-        }
-
-        converter = converters.get(format, self._to_srt)
-        content = converter(body, title)
-
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(content)
-
-        return {
+        # Fallbacks
+        result: Dict[str, Any] = {
             "success": True,
-            "bvid": sub_list.get("bvid"),
-            "title": sub_list.get("title"),
-            "language": language,
-            "format": format,
-            "filepath": filepath,
-            "entries": len(body),
+            "source": "fallback",
+            "message": "No CC subtitle available; ran fallback strategies.",
         }
+
+        # 1) Speech recognition
+        try:
+            from faster_whisper import WhisperModel  # noqa: F401  # presence check
+            transcribed = await self._fallback_whisper(video, info, out, base)
+            result["transcription"] = transcribed
+        except Exception as e:  # noqa: BLE001
+            result["transcription"] = {"success": False, "message": str(e)}
+
+        # 2) Danmaku as subtitle
+        try:
+            danmaku_result = await self._fallback_danmaku(video, info, out, base)
+            result["danmaku"] = danmaku_result
+        except Exception as e:  # noqa: BLE001
+            result["danmaku"] = {"success": False, "message": str(e)}
+
+        return result
 
     async def convert(
         self,
         input_path: str,
-        output_format: str,
+        output_format: str = "srt",
         output_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Convert a subtitle file to a different format.
-
-        Args:
-            input_path: Path to the input subtitle file.
-            output_format: Target format ('srt', 'ass', 'vtt', 'txt').
-            output_dir: Output directory (defaults to same as input).
-
-        Returns:
-            Conversion result.
-        """
         if not os.path.exists(input_path):
             return {"success": False, "message": f"File not found: {input_path}"}
 
-        with open(input_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        try:
+            entries = _read_subtitle(input_path)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": f"Parse failed: {e}"}
 
-        # Try to detect input format and parse
-        body = self._parse_subtitle(content, input_path)
-        if body is None:
-            return {"success": False, "message": "Cannot parse input subtitle file"}
-
-        out_dir = output_dir or os.path.dirname(input_path)
-        base_name = os.path.splitext(os.path.basename(input_path))[0]
-        output_path = os.path.join(out_dir, f"{base_name}.{output_format}")
-
-        converters = {
-            "srt": self._to_srt,
-            "ass": self._to_ass,
-            "vtt": self._to_vtt,
-            "txt": self._to_txt,
-            "json": self._to_json,
-        }
-
-        converter = converters.get(output_format, self._to_srt)
-        output_content = converter(body, base_name)
-
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(output_content)
-
+        out = ensure_dir(output_dir or self.output_dir)
+        base = os.path.splitext(os.path.basename(input_path))[0]
+        ext = output_format.lower()
+        dest = os.path.join(out, sanitize_filename(f"{base}.{ext}"))
+        _write_subtitle(entries, dest, ext)
         return {
             "success": True,
             "input": input_path,
-            "output": output_path,
-            "format": output_format,
-            "entries": len(body),
+            "output": dest,
+            "entries": len(entries),
         }
 
     async def merge(
         self,
         input_paths: List[str],
         output_path: str,
-        output_format: str = "srt",
+        output_format: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Merge multiple subtitle files into one.
+        all_entries: List[Dict[str, Any]] = []
+        offset = 0.0
+        for p in input_paths or []:
+            if not os.path.exists(p):
+                return {"success": False, "message": f"File not found: {p}"}
+            entries = _read_subtitle(p)
+            for e in entries:
+                e2 = dict(e)
+                e2["from"] = (e.get("from") or 0) + offset
+                e2["to"] = (e.get("to") or 0) + offset
+                all_entries.append(e2)
+            if entries:
+                offset = all_entries[-1]["to"]
 
-        Args:
-            input_paths: List of input subtitle file paths.
-            output_path: Output file path.
-            output_format: Output format.
-
-        Returns:
-            Merge result.
-        """
-        all_body = []
-        time_offset = 0.0
-
-        for path in input_paths:
-            if not os.path.exists(path):
-                return {"success": False, "message": f"File not found: {path}"}
-
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read()
-
-            body = self._parse_subtitle(content, path)
-            if body is None:
-                return {"success": False, "message": f"Cannot parse: {path}"}
-
-            # Offset timestamps
-            for entry in body:
-                entry["from"] = entry.get("from", 0) + time_offset
-                entry["to"] = entry.get("to", 0) + time_offset
-
-            if body:
-                time_offset = body[-1].get("to", 0) + 0.5
-
-            all_body.extend(body)
-
-        converters = {
-            "srt": self._to_srt,
-            "ass": self._to_ass,
-            "vtt": self._to_vtt,
-            "txt": self._to_txt,
-            "json": self._to_json,
-        }
-
-        converter = converters.get(output_format, self._to_srt)
-        output_content = converter(all_body, "merged")
-
+        ext = (output_format or os.path.splitext(output_path)[1].lstrip(".") or "srt").lower()
         ensure_dir(os.path.dirname(output_path) or ".")
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(output_content)
-
+        _write_subtitle(all_entries, output_path, ext)
         return {
             "success": True,
+            "files": list(input_paths or []),
             "output": output_path,
-            "format": output_format,
-            "total_entries": len(all_body),
-            "merged_files": len(input_paths),
+            "entries": len(all_entries),
         }
 
-    async def _fallback_get_text(
-        self,
-        url: str,
-        bvid: str,
-        title: str,
-        format: str = "srt",
-        output_dir: str = "./subtitles",
-    ) -> Dict[str, Any]:
-        """Fallback strategy when no CC subtitles are available.
+    async def _fallback_whisper(self, video, info, out_dir, base) -> Dict[str, Any]:
+        """Use faster-whisper to transcribe the video's audio track."""
+        from faster_whisper import WhisperModel
 
-        Strategy 1: Download audio and transcribe using faster-whisper.
-        Strategy 2: Fetch danmaku (bullet comments) as text reference.
+        if self.downloader is None:
+            return {"success": False, "message": "Downloader not available for fallback"}
+        dl = await self.downloader.download(
+            url=video.get_bvid(),
+            quality="360p",
+            output_dir=out_dir,
+            format="mp3",
+        )
+        if not dl.get("success"):
+            return {"success": False, "message": dl.get("message", "audio download failed")}
+        audio_path = dl.get("file_path") or dl.get("audio_path")
+        if not audio_path or not os.path.exists(audio_path):
+            return {"success": False, "message": "Audio file missing after download"}
 
-        Both strategies run and results are returned together.
+        model = WhisperModel("base", device="cpu", compute_type="int8")
+        segments, _ = model.transcribe(audio_path)
+        entries = [
+            {"from": s.start, "to": s.end, "content": s.text.strip()}
+            for s in segments
+        ]
+        dest = os.path.join(out_dir, sanitize_filename(f"{base}_transcribed.srt"))
+        _write_subtitle(entries, dest, "srt")
+        return {"success": True, "filepath": dest, "entries": len(entries)}
 
-        Args:
-            url: Bilibili video URL or BV number.
-            bvid: Video BV ID.
-            title: Video title.
-            format: Output subtitle format.
-            output_dir: Output directory for subtitle files.
-
-        Returns:
-            Combined result dict with transcription and/or danmaku.
-        """
-        results = {
-            "success": False,
-            "bvid": bvid,
-            "title": title,
-            "cc_subtitle": False,
-            "message": "No CC subtitles available. Attempting fallback strategies...",
-        }
-
-        # --- Strategy 1: Speech recognition via faster-whisper ---
-        transcribe_result = await self._transcribe_fallback(url, bvid, title, format, output_dir)
-        if transcribe_result.get("success"):
-            results["success"] = True
-            results["transcription"] = transcribe_result
-        else:
-            results["transcription"] = {"success": False, "message": transcribe_result.get("message", "Transcription failed")}
-
-        # --- Strategy 2: Danmaku as text reference ---
-        danmaku_result = await self._danmaku_fallback(url, bvid, title, output_dir)
-        if danmaku_result.get("success"):
-            results["success"] = True
-            results["danmaku"] = danmaku_result
-        else:
-            results["danmaku"] = {"success": False, "message": danmaku_result.get("message", "Danmaku fetch failed")}
-
-        if results["success"]:
-            results["message"] = "No CC subtitles found. Fallback results provided."
-        else:
-            results["message"] = "No CC subtitles found. All fallback strategies failed."
-
-        return results
-
-    async def _transcribe_fallback(
-        self,
-        url: str,
-        bvid: str,
-        title: str,
-        format: str = "srt",
-        output_dir: str = "./subtitles",
-    ) -> Dict[str, Any]:
-        """Fallback: download audio and transcribe using faster-whisper.
-
-        Args:
-            url: Bilibili video URL or BV number.
-            bvid: Video BV ID.
-            title: Video title.
-            format: Output subtitle format.
-            output_dir: Output directory.
-
-        Returns:
-            Transcription result dict.
-        """
-        try:
-            from faster_whisper import WhisperModel
-        except ImportError:
-            return {
-                "success": False,
-                "message": "Speech recognition requires 'faster-whisper'. "
-                           "Install with: pip install faster-whisper",
-            }
-
-        if not self.downloader:
-            return {
-                "success": False,
-                "message": "Speech recognition requires a downloader instance.",
-            }
-
-        # Step 1: Download audio to a temporary directory
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            download_result = await self.downloader.download(
-                url=url, format="mp3", output_dir=tmp_dir,
-            )
-            if not download_result.get("success"):
-                return {
-                    "success": False,
-                    "message": f"Audio download failed: {download_result.get('message', 'unknown error')}",
-                }
-
-            audio_path = download_result["filepath"]
-
-            # Step 2: Transcribe audio using faster-whisper
-            model = WhisperModel("base", device="cpu", compute_type="int8")
-            segments, info = model.transcribe(audio_path, language="zh", beam_size=5)
-
-            # Collect transcription results into subtitle body format
-            body = []
-            for segment in segments:
-                text = segment.text.strip()
-                if text:
-                    body.append({
-                        "from": segment.start,
-                        "to": segment.end,
-                        "content": text,
-                    })
-
-        if not body:
-            return {
-                "success": False,
-                "message": "Speech recognition produced no results.",
-            }
-
-        # Step 3: Convert and save
-        safe_title = sanitize_filename(title or bvid)
-        filename = f"{safe_title}_transcribed.{format}"
-        filepath = os.path.join(output_dir, filename)
-
-        converters = {
-            "srt": self._to_srt,
-            "ass": self._to_ass,
-            "vtt": self._to_vtt,
-            "txt": self._to_txt,
-            "json": self._to_json,
-        }
-        converter = converters.get(format, self._to_srt)
-        content = converter(body, safe_title)
-
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(content)
-
-        return {
-            "success": True,
-            "source": "speech_recognition",
-            "model": "faster-whisper (base)",
-            "language": f"zh (detected: {info.language}, prob: {info.language_probability:.2f})",
-            "format": format,
-            "filepath": filepath,
-            "entries": len(body),
-        }
-
-    async def _danmaku_fallback(
-        self,
-        url: str,
-        bvid: str,
-        title: str,
-        output_dir: str = "./subtitles",
-    ) -> Dict[str, Any]:
-        """Fallback: fetch danmaku (bullet comments) as text reference.
-
-        Args:
-            url: Bilibili video URL or BV number.
-            bvid: Video BV ID.
-            title: Video title.
-            output_dir: Output directory.
-
-        Returns:
-            Danmaku result dict.
-        """
-        if not self.player:
-            return {
-                "success": False,
-                "message": "Danmaku fallback requires a player instance.",
-            }
-
-        danmaku_result = await self.player.get_danmaku(url=url)
-        if not danmaku_result.get("success"):
-            return {
-                "success": False,
-                "message": f"Danmaku fetch failed: {danmaku_result.get('message', 'unknown error')}",
-            }
-
-        danmaku_list = danmaku_result.get("danmaku", [])
-        if not danmaku_list:
-            return {
-                "success": False,
-                "message": "No danmaku found for this video.",
-            }
-
-        # Convert danmaku to subtitle body format (sorted by time)
-        body = []
-        for dm in danmaku_list:
-            body.append({
-                "from": dm.get("time", 0),
-                "to": dm.get("time", 0) + 3.0,  # Danmaku display ~3 seconds
-                "content": dm.get("content", ""),
+    async def _fallback_danmaku(self, video, info, out_dir, base) -> Dict[str, Any]:
+        danmakus = await video.get_danmakus(page_index=0)
+        entries = []
+        for dm in danmakus:
+            t = getattr(dm, "dm_time", 0) or 0
+            entries.append({
+                "from": t,
+                "to": t + 4,
+                "content": getattr(dm, "text", "") or "",
             })
-
-        # Save as SRT
-        safe_title = sanitize_filename(title or bvid)
-        filename = f"{safe_title}_danmaku.srt"
-        filepath = os.path.join(output_dir, filename)
-
-        content = self._to_srt(body, safe_title)
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(content)
-
-        return {
-            "success": True,
-            "source": "danmaku",
-            "filepath": filepath,
-            "entries": len(body),
-            "total_danmaku": danmaku_result.get("danmaku_count", len(danmaku_list)),
-        }
+        entries.sort(key=lambda e: e["from"])
+        dest = os.path.join(out_dir, sanitize_filename(f"{base}_danmaku.srt"))
+        _write_subtitle(entries, dest, "srt")
+        return {"success": True, "filepath": dest, "entries": len(entries)}
 
     async def execute(self, action: str, **kwargs) -> Dict[str, Any]:
-        """Execute a subtitle action.
-
-        Args:
-            action: Action name ('download', 'list', 'convert', 'merge').
-            **kwargs: Additional parameters for the action.
-
-        Returns:
-            Action result dict.
-        """
         actions = {
+            "list": self.list,
             "download": self.download,
-            "list": self.list_subtitles,
             "convert": self.convert,
             "merge": self.merge,
         }
-
         handler = actions.get(action)
         if not handler:
             return {"success": False, "message": f"Unknown action: {action}"}
-
-        import inspect
         sig = inspect.signature(handler)
-        valid_params = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        valid = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return await handler(**valid)
 
-        return await handler(**valid_params)
 
-    # --- Format converters ---
+# ---------------------------------------------------------------------------
+# Format helpers
+# ---------------------------------------------------------------------------
 
-    @staticmethod
-    def _format_time_srt(seconds: float) -> str:
-        """Format seconds to SRT timestamp (HH:MM:SS,mmm)."""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        millis = int((seconds % 1) * 1000)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+def _fmt_ts(seconds: float, sep: str = ",") -> str:
+    if seconds is None:
+        seconds = 0
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    millis = int(round((seconds - int(seconds)) * 1000))
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
 
-    @staticmethod
-    def _format_time_vtt(seconds: float) -> str:
-        """Format seconds to VTT timestamp (HH:MM:SS.mmm)."""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        millis = int((seconds % 1) * 1000)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
-    @staticmethod
-    def _format_time_ass(seconds: float) -> str:
-        """Format seconds to ASS timestamp (H:MM:SS.cc)."""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        centis = int((seconds % 1) * 100)
-        return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
+def _write_subtitle(entries: List[Dict[str, Any]], dest: str, ext: str) -> None:
+    ext = ext.lower()
+    if ext == "json":
+        with open(dest, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=2)
+        return
+    if ext == "txt":
+        with open(dest, "w", encoding="utf-8") as f:
+            for e in entries:
+                f.write((e.get("content") or "") + "\n")
+        return
+    if ext == "vtt":
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write("WEBVTT\n\n")
+            for i, e in enumerate(entries, 1):
+                f.write(f"{i}\n")
+                f.write(f"{_fmt_ts(e.get('from'), '.')} --> {_fmt_ts(e.get('to'), '.')}\n")
+                f.write((e.get("content") or "") + "\n\n")
+        return
+    if ext == "ass":
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write("[Script Info]\nScriptType: v4.00+\n\n[Events]\n")
+            f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            for e in entries:
+                start = _fmt_ts(e.get("from"), ".")[:-1]
+                end = _fmt_ts(e.get("to"), ".")[:-1]
+                f.write(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{(e.get('content') or '').replace(chr(10), ' ')}\n")
+        return
+    # default: srt
+    with open(dest, "w", encoding="utf-8") as f:
+        for i, e in enumerate(entries, 1):
+            f.write(f"{i}\n")
+            f.write(f"{_fmt_ts(e.get('from'))} --> {_fmt_ts(e.get('to'))}\n")
+            f.write((e.get("content") or "") + "\n\n")
 
-    @classmethod
-    def _to_srt(cls, body: List[Dict], title: str = "") -> str:
-        """Convert subtitle body to SRT format."""
-        lines = []
-        for i, entry in enumerate(body, 1):
-            start = cls._format_time_srt(entry.get("from", 0))
-            end = cls._format_time_srt(entry.get("to", 0))
-            content = entry.get("content", "")
-            lines.append(f"{i}\n{start} --> {end}\n{content}\n")
-        return "\n".join(lines)
 
-    @classmethod
-    def _to_vtt(cls, body: List[Dict], title: str = "") -> str:
-        """Convert subtitle body to WebVTT format."""
-        lines = ["WEBVTT", ""]
-        for i, entry in enumerate(body, 1):
-            start = cls._format_time_vtt(entry.get("from", 0))
-            end = cls._format_time_vtt(entry.get("to", 0))
-            content = entry.get("content", "")
-            lines.append(f"{i}\n{start} --> {end}\n{content}\n")
-        return "\n".join(lines)
+def _parse_ts(ts: str) -> float:
+    ts = ts.strip().replace(",", ".")
+    h, m, rest = ts.split(":")
+    return int(h) * 3600 + int(m) * 60 + float(rest)
 
-    @classmethod
-    def _to_ass(cls, body: List[Dict], title: str = "") -> str:
-        """Convert subtitle body to ASS format."""
-        header = f"""[Script Info]
-Title: {title}
-ScriptType: v4.00+
-Collisions: Normal
-PlayDepth: 0
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+def _read_subtitle(path: str) -> List[Dict[str, Any]]:
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-        lines = [header]
-        for entry in body:
-            start = cls._format_time_ass(entry.get("from", 0))
-            end = cls._format_time_ass(entry.get("to", 0))
-            content = entry.get("content", "").replace("\n", "\\N")
-            lines.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{content}")
+    if ext == "json":
+        data = json.loads(text)
+        if isinstance(data, dict) and "body" in data:
+            return data["body"]
+        if isinstance(data, list):
+            return data
+        return []
 
-        return "\n".join(lines)
+    if ext in ("srt", "vtt"):
+        entries: List[Dict[str, Any]] = []
+        block: List[str] = []
+        for raw in text.splitlines() + [""]:
+            line = raw.rstrip("\r")
+            if line.strip() == "":
+                if block:
+                    timing_idx = 0
+                    if block and "-->" not in block[0]:
+                        timing_idx = 1
+                    if timing_idx < len(block) and "-->" in block[timing_idx]:
+                        start, end = [s.strip() for s in block[timing_idx].split("-->")]
+                        content = "\n".join(block[timing_idx + 1:]).strip()
+                        try:
+                            entries.append({
+                                "from": _parse_ts(start),
+                                "to": _parse_ts(end),
+                                "content": content,
+                            })
+                        except Exception:  # noqa: BLE001
+                            pass
+                    block = []
+            else:
+                block.append(line)
+        return entries
 
-    @staticmethod
-    def _to_txt(body: List[Dict], title: str = "") -> str:
-        """Convert subtitle body to plain text."""
-        lines = []
-        for entry in body:
-            content = entry.get("content", "")
-            if content.strip():
-                lines.append(content)
-        return "\n".join(lines)
+    if ext == "txt":
+        return [{"from": 0, "to": 0, "content": l} for l in text.splitlines() if l.strip()]
 
-    @staticmethod
-    def _to_json(body: List[Dict], title: str = "") -> str:
-        """Convert subtitle body to JSON format."""
-        return json.dumps(
-            {"title": title, "body": body},
-            ensure_ascii=False,
-            indent=2,
-        )
-
-    @staticmethod
-    def _parse_subtitle(content: str, filepath: str) -> Optional[List[Dict]]:
-        """Parse a subtitle file into internal body format.
-
-        Args:
-            content: File content.
-            filepath: File path (used to detect format).
-
-        Returns:
-            List of subtitle entries or None.
-        """
-        ext = os.path.splitext(filepath)[1].lower()
-
-        if ext == ".json":
-            try:
-                data = json.loads(content)
-                if isinstance(data, dict) and "body" in data:
-                    return data["body"]
-                if isinstance(data, list):
-                    return data
-            except json.JSONDecodeError:
-                return None
-
-        if ext == ".srt":
-            return SubtitleDownloader._parse_srt(content)
-
-        if ext == ".vtt":
-            # Remove WEBVTT header
-            content = content.replace("WEBVTT", "").strip()
-            return SubtitleDownloader._parse_srt(content)
-
-        if ext == ".txt":
-            lines = content.strip().split("\n")
-            body = []
-            for i, line in enumerate(lines):
-                if line.strip():
-                    body.append({
-                        "from": i * 3.0,
-                        "to": (i + 1) * 3.0,
-                        "content": line.strip(),
-                    })
-            return body
-
-        return None
-
-    @staticmethod
-    def _parse_srt(content: str) -> List[Dict]:
-        """Parse SRT format content."""
-        import re
-
-        body = []
-        blocks = re.split(r"\n\s*\n", content.strip())
-
-        for block in blocks:
-            lines = block.strip().split("\n")
-            if len(lines) < 3:
-                continue
-
-            time_match = re.match(
-                r"(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})",
-                lines[1],
-            )
-            if not time_match:
-                continue
-
-            start_str = time_match.group(1).replace(",", ".")
-            end_str = time_match.group(2).replace(",", ".")
-
-            def parse_ts(ts: str) -> float:
-                parts = ts.split(":")
-                return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-
-            body.append({
-                "from": parse_ts(start_str),
-                "to": parse_ts(end_str),
-                "content": "\n".join(lines[2:]),
-            })
-
-        return body
+    raise ValueError(f"Unsupported subtitle format: {ext}")

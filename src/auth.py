@@ -1,14 +1,26 @@
-"""Authentication and credential management for Bilibili API."""
+"""Credential container for the Bilibili All-in-One skill.
+
+This module centralizes Bilibili session credentials. All API calls run
+through `bilibili-api-python`, so `BilibiliAuth` mainly acts as:
+
+- the single source of truth for sessdata / bili_jct / buvid3 / dedeuserid
+  / ac_time_value across the process
+- a factory for `bilibili_api.Credential` instances (`to_credential()`)
+- an optional persistence layer (`.credentials.json`, 0600)
+
+Credential resolution order (highest priority first):
+1. Explicit constructor parameters
+2. Explicit `credential_file` (JSON)
+3. Persisted `.credentials.json` (only when `persist=True`)
+4. Environment variables (`BILIBILI_SESSDATA`, `BILIBILI_BILI_JCT`,
+   `BILIBILI_BUVID3`, `BILIBILI_DEDEUSERID`, `BILIBILI_AC_TIME_VALUE`)
+"""
 
 import json
 import os
 from typing import Optional, Dict, Any
 
-import httpx
 
-from .utils import DEFAULT_HEADERS, API_BASE
-
-# Default path for persisted credentials (relative to project root)
 DEFAULT_CREDENTIAL_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     ".credentials.json",
@@ -16,39 +28,18 @@ DEFAULT_CREDENTIAL_FILE = os.path.join(
 
 
 class BilibiliAuth:
-    """Manage Bilibili authentication credentials and cookies.
-
-    Supports login via SESSDATA cookie, QR code, and credential file.
-    Credentials can optionally be persisted to disk for reuse across sessions.
-    """
+    """Credential container + `bilibili_api.Credential` factory."""
 
     def __init__(
         self,
         sessdata: Optional[str] = None,
         bili_jct: Optional[str] = None,
         buvid3: Optional[str] = None,
+        dedeuserid: Optional[str] = None,
+        ac_time_value: Optional[str] = None,
         credential_file: Optional[str] = None,
         persist: Optional[bool] = None,
     ):
-        """Initialize BilibiliAuth.
-
-        Credential resolution order (highest priority first):
-        1. Explicit parameters (sessdata, bili_jct, buvid3)
-        2. credential_file (JSON file)
-        3. Persisted credential file (~/.credentials.json) if persist=True
-        4. Environment variables (BILIBILI_SESSDATA, etc.)
-
-        Args:
-            sessdata: SESSDATA cookie value.
-            bili_jct: bili_jct cookie value (CSRF token).
-            buvid3: buvid3 cookie value.
-            credential_file: Path to a JSON file containing credentials.
-            persist: Whether to persist credentials to disk.
-                True  = auto-load from and auto-save to the default credential file.
-                False = never persist (in-memory only).
-                None  = check BILIBILI_PERSIST env var, default to False.
-        """
-        # Resolve persist flag
         if persist is None:
             persist = os.environ.get("BILIBILI_PERSIST", "").lower() in (
                 "1", "true", "yes",
@@ -59,123 +50,123 @@ class BilibiliAuth:
         self.sessdata = sessdata
         self.bili_jct = bili_jct
         self.buvid3 = buvid3
+        self.dedeuserid = dedeuserid
+        self.ac_time_value = ac_time_value
 
-        # Load from explicit credential file
         if credential_file and os.path.exists(credential_file):
             self._load_from_file(credential_file)
-        # Auto-load from default persisted file when persist is enabled
         elif self._persist and os.path.exists(self._credential_path):
             self._load_from_file(self._credential_path)
 
-        # Try environment variables as fallback
         if not self.sessdata:
-            self.sessdata = os.environ.get("BILIBILI_SESSDATA", "")
+            self.sessdata = os.environ.get("BILIBILI_SESSDATA", "") or None
         if not self.bili_jct:
-            self.bili_jct = os.environ.get("BILIBILI_BILI_JCT", "")
+            self.bili_jct = os.environ.get("BILIBILI_BILI_JCT", "") or None
         if not self.buvid3:
-            self.buvid3 = os.environ.get("BILIBILI_BUVID3", "")
+            self.buvid3 = os.environ.get("BILIBILI_BUVID3", "") or None
+        if not self.dedeuserid:
+            self.dedeuserid = os.environ.get("BILIBILI_DEDEUSERID", "") or None
+        if not self.ac_time_value:
+            self.ac_time_value = os.environ.get("BILIBILI_AC_TIME_VALUE", "") or None
 
-        # Auto-save if persist is enabled and we have valid credentials
         if self._persist and self.is_authenticated:
             self.save_to_file(self._credential_path)
 
     def _load_from_file(self, filepath: str) -> None:
-        """Load credentials from a JSON file.
-
-        Args:
-            filepath: Path to the credential JSON file.
-        """
         with open(filepath, "r", encoding="utf-8") as f:
             cred = json.load(f)
-        self.sessdata = cred.get("sessdata", self.sessdata)
-        self.bili_jct = cred.get("bili_jct", self.bili_jct)
-        self.buvid3 = cred.get("buvid3", self.buvid3)
+        self.sessdata = cred.get("sessdata") or self.sessdata
+        self.bili_jct = cred.get("bili_jct") or self.bili_jct
+        self.buvid3 = cred.get("buvid3") or self.buvid3
+        self.dedeuserid = cred.get("dedeuserid") or self.dedeuserid
+        self.ac_time_value = cred.get("ac_time_value") or self.ac_time_value
 
     @property
     def is_authenticated(self) -> bool:
-        """Check if valid credentials are available."""
+        """True when at least `sessdata` is present.
+
+        Write operations additionally require `bili_jct`; modules needing it
+        must check for themselves.
+        """
+        return bool(self.sessdata)
+
+    @property
+    def has_csrf(self) -> bool:
+        """True when both `sessdata` and `bili_jct` are present."""
         return bool(self.sessdata and self.bili_jct)
 
-    @property
-    def cookies(self) -> Dict[str, str]:
-        """Get cookies dict for HTTP requests."""
-        cookies = {}
-        if self.sessdata:
-            cookies["SESSDATA"] = self.sessdata
-        if self.bili_jct:
-            cookies["bili_jct"] = self.bili_jct
-        if self.buvid3:
-            cookies["buvid3"] = self.buvid3
-        return cookies
+    def to_credential(self):
+        """Construct a `bilibili_api.Credential` from the current fields.
 
-    @property
-    def csrf(self) -> str:
-        """Get CSRF token (bili_jct)."""
-        return self.bili_jct or ""
-
-    def get_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        """Get HTTP headers with authentication.
-
-        Args:
-            extra: Additional headers to include.
-
-        Returns:
-            Headers dictionary.
+        Built fresh on every call so the returned object always reflects
+        the latest state (e.g. after `update_from_credential`).
         """
-        headers = DEFAULT_HEADERS.copy()
-        if extra:
-            headers.update(extra)
-        return headers
+        from bilibili_api import Credential  # lazy import
 
-    def get_client(self) -> httpx.AsyncClient:
-        """Create an authenticated async HTTP client.
-
-        Returns:
-            httpx.AsyncClient configured with credentials.
-        """
-        return httpx.AsyncClient(
-            headers=self.get_headers(),
-            cookies=self.cookies,
-            timeout=30.0,
-            follow_redirects=True,
+        return Credential(
+            sessdata=self.sessdata or None,
+            bili_jct=self.bili_jct or None,
+            buvid3=self.buvid3 or None,
+            dedeuserid=self.dedeuserid or None,
+            ac_time_value=self.ac_time_value or None,
         )
 
-    async def verify(self) -> Dict[str, Any]:
-        """Verify the current credentials by calling the user info API.
+    def update_from_credential(self, cred) -> None:
+        """Overwrite in-memory fields from a `bilibili_api.Credential`.
 
-        Returns:
-            User info dict if credentials are valid, error dict otherwise.
+        Called by the login module after a successful auth flow so the rest
+        of the process immediately sees the new credentials. Respects the
+        `persist` flag and saves to disk if enabled.
         """
+        def _get(obj, name):
+            return getattr(obj, name, None) or None
+
+        self.sessdata = _get(cred, "sessdata") or self.sessdata
+        self.bili_jct = _get(cred, "bili_jct") or self.bili_jct
+        self.buvid3 = _get(cred, "buvid3") or self.buvid3
+        self.dedeuserid = _get(cred, "dedeuserid") or self.dedeuserid
+        self.ac_time_value = _get(cred, "ac_time_value") or self.ac_time_value
+
+        if self._persist and self.is_authenticated:
+            self.save_to_file(self._credential_path)
+
+    def clear(self) -> None:
+        """Drop all credentials in-memory. Also removes the persisted file
+        if persistence is enabled."""
+        self.sessdata = None
+        self.bili_jct = None
+        self.buvid3 = None
+        self.dedeuserid = None
+        self.ac_time_value = None
+        if self._persist:
+            self.clear_persisted()
+
+    async def verify(self) -> Dict[str, Any]:
+        """Verify credentials by calling the self-info API."""
         if not self.is_authenticated:
             return {"success": False, "message": "No credentials provided"}
 
-        async with self.get_client() as client:
-            resp = await client.get(f"{API_BASE}/x/web-interface/nav")
-            data = resp.json()
+        try:
+            from bilibili_api.user import get_self_info
 
-        if data.get("code") == 0:
-            info = data["data"]
-            return {
-                "success": True,
-                "uid": info.get("mid"),
-                "username": info.get("uname"),
-                "vip_type": info.get("vipType"),
-                "level": info.get("level_info", {}).get("current_level"),
-            }
-        return {"success": False, "message": data.get("message", "Unknown error")}
+            info = await get_self_info(self.to_credential())
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "message": f"Verify failed: {e}"}
+
+        return {
+            "success": True,
+            "uid": info.get("mid"),
+            "username": info.get("uname"),
+            "vip_type": info.get("vipType"),
+            "level": info.get("level_info", {}).get("current_level"),
+        }
 
     @property
     def persist(self) -> bool:
-        """Whether credential persistence is enabled."""
         return self._persist
 
     @persist.setter
     def persist(self, value: bool) -> None:
-        """Enable or disable credential persistence.
-
-        When enabling, credentials are immediately saved to disk.
-        When disabling, the persisted file is deleted if it exists.
-        """
         self._persist = value
         if value and self.is_authenticated:
             self.save_to_file(self._credential_path)
@@ -183,39 +174,27 @@ class BilibiliAuth:
             os.remove(self._credential_path)
 
     def clear_persisted(self) -> None:
-        """Delete the persisted credential file from disk."""
         if os.path.exists(self._credential_path):
             os.remove(self._credential_path)
 
     def save_to_file(self, filepath: Optional[str] = None) -> None:
-        """Save current credentials to a JSON file.
-
-        The file is created with restrictive permissions (owner read/write
-        only, 0600) to minimize exposure risk.
-
-        Args:
-            filepath: Path to save the credential file.
-                      Defaults to the configured credential path.
-        """
+        """Save credentials with 0600 permissions."""
         filepath = filepath or self._credential_path
         cred = {
             "sessdata": self.sessdata,
             "bili_jct": self.bili_jct,
             "buvid3": self.buvid3,
+            "dedeuserid": self.dedeuserid,
+            "ac_time_value": self.ac_time_value,
         }
         os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
 
-        # Open with restrictive permissions (0600 = owner read/write only)
         fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        # os.fdopen takes ownership of fd and will close it automatically,
-        # so we must NOT call os.close(fd) after os.fdopen succeeds.
         f = None
         try:
             f = os.fdopen(fd, "w", encoding="utf-8")
             json.dump(cred, f, indent=2)
         except Exception:
-            # Only close fd manually if os.fdopen itself failed (f is None),
-            # because os.fdopen did not take ownership yet.
             if f is None:
                 os.close(fd)
             raise
