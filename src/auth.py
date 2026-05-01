@@ -47,16 +47,19 @@ class BilibiliAuth:
         self._persist = persist
         self._credential_path = credential_file or DEFAULT_CREDENTIAL_FILE
 
+        # Initialize attributes before any file loading
         self.sessdata = sessdata
         self.bili_jct = bili_jct
         self.buvid3 = buvid3
         self.dedeuserid = dedeuserid
         self.ac_time_value = ac_time_value
 
+        # Load from file only if it exists — missing file should NOT block
+        # the fallback to env vars below (Bug 6 fix)
         if credential_file and os.path.exists(credential_file):
             self._load_from_file(credential_file)
-        elif self._persist and os.path.exists(self._credential_path):
-            self._load_from_file(self._credential_path)
+        elif self._persist and os.path.exists(DEFAULT_CREDENTIAL_FILE):
+            self._load_from_file(DEFAULT_CREDENTIAL_FILE)
 
         if not self.sessdata:
             self.sessdata = os.environ.get("BILIBILI_SESSDATA", "") or None

@@ -1,5 +1,5 @@
 {
-  "name": "bilibili-all-in-one",
+  "name": "bilibili-skills",
   "description": "A comprehensive Bilibili toolkit built on bilibili-api-python: hot trending, video download, watcher, subtitle, player, publisher, plus login, own-video management, comment operations, private messaging, and creator analytics — all through a single unified interface.",
   "version": "2.0.0",
   "author": "wscats",
@@ -109,7 +109,9 @@
     "main.py",
     "requirements.txt",
     "skill.json",
-    "skill.md",
+    "SKILL.md",
+    "CLAUDE.md",
+    "STRUCTURE.md",
     "LICENSE",
     "README.md",
     "src/__init__.py",
@@ -125,7 +127,8 @@
     "src/video_manager.py",
     "src/comment_ops.py",
     "src/message_ops.py",
-    "src/data_ops.py"
+    "src/data_ops.py",
+    "references/qr-login-architecture.md"
   ],
   "skills": [
     {

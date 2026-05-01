@@ -35,7 +35,7 @@ class LoginManager:
         self._qr_sessions: Dict[str, Dict[str, Any]] = {}
 
     def _cleanup_qr_session(self, session_id: str) -> None:
-        """Drop a QR session and remove its on-disk PNG if any."""
+        """Drop a QR session and remove its on-disk PNG + pickle if any."""
         entry = self._qr_sessions.pop(session_id, None)
         if not entry:
             return
@@ -43,6 +43,12 @@ class LoginManager:
         if png_path and os.path.exists(png_path):
             try:
                 os.remove(png_path)
+            except OSError:
+                pass
+        session_data_path = entry.get("session_data_path")
+        if session_data_path and os.path.exists(session_data_path):
+            try:
+                os.remove(session_data_path)
             except OSError:
                 pass
         # bilibili-api also writes a transient `qrcode.png` to the temp dir
@@ -53,6 +59,36 @@ class LoginManager:
                 os.remove(shared)
             except OSError:
                 pass
+
+    def _recover_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Recover a QR session from disk (for cross-process qr_poll / qr_wait).
+
+        When `qr_start` runs in one CLI invocation and `qr_wait` in another,
+        the in-memory session is lost. This method reads the pickled QrCodeLogin
+        from /tmp/bili_qr_session_<id>.pkl and restores it.
+        """
+        session_data_path = os.path.join(
+            tempfile.gettempdir(), f"bili_qr_session_{session_id}.pkl"
+        )
+        if not os.path.exists(session_data_path):
+            return None
+        try:
+            import pickle
+            with open(session_data_path, "rb") as f:
+                login = pickle.load(f)
+            png_path = os.path.join(
+                tempfile.gettempdir(), f"bili_qr_{session_id}.png"
+            )
+            entry = {
+                "login": login,
+                "png_path": png_path if os.path.exists(png_path) else None,
+                "session_data_path": session_data_path,
+            }
+            # Cache in memory so subsequent polls don't need to re-read
+            self._qr_sessions[session_id] = entry
+            return entry
+        except Exception:  # noqa: BLE001
+            return None
 
     def _reap_stale_qr_pngs(self) -> None:
         """Best-effort cleanup of stranded `bili_qr_*.png` files.
@@ -110,7 +146,18 @@ class LoginManager:
         except Exception:  # noqa: BLE001
             pass
 
-        self._qr_sessions[session_id] = {"login": login, "png_path": qr_png_path}
+        # Persist session to disk so qr_wait can recover it across processes
+        session_data_path = os.path.join(
+            tempfile.gettempdir(), f"bili_qr_session_{session_id}.pkl"
+        )
+        try:
+            import pickle
+            with open(session_data_path, "wb") as f:
+                pickle.dump(login, f)
+        except Exception:  # noqa: BLE001
+            pass
+
+        self._qr_sessions[session_id] = {"login": login, "png_path": qr_png_path, "session_data_path": session_data_path}
 
         return {
             "success": True,
@@ -124,6 +171,9 @@ class LoginManager:
     async def qr_poll(self, session_id: str) -> Dict[str, Any]:
         """Check a QR session's state once."""
         entry = self._qr_sessions.get(session_id)
+        if entry is None:
+            # Try to recover session from disk (cross-process support)
+            entry = self._recover_session(session_id)
         if entry is None:
             return {"success": False, "message": f"Unknown session_id: {session_id}"}
         login = entry["login"]
@@ -141,6 +191,7 @@ class LoginManager:
         if state == QrCodeLoginEvents.DONE:
             cred = login.get_credential()
             self.auth.update_from_credential(cred)
+            self._save_credentials_to_default_file()
             self._cleanup_qr_session(session_id)
             result["logged_in"] = True
         elif state == QrCodeLoginEvents.TIMEOUT:
@@ -272,6 +323,7 @@ class LoginManager:
 
         if isinstance(result, Credential):
             self.auth.update_from_credential(result)
+            self._save_credentials_to_default_file()
             return {"success": True, "logged_in": True}
         # LoginCheck: additional step needed (e.g. 2FA/SMS). Surface raw.
         return {
@@ -299,3 +351,18 @@ class LoginManager:
         sig = inspect.signature(handler)
         valid = {k: v for k, v in kwargs.items() if k in sig.parameters}
         return await handler(**valid)
+
+    def _save_credentials_to_default_file(self) -> None:
+        """Persist current credentials to ~/.hermes/bilibili-credentials.json (0600).
+
+        Called automatically after any successful login (QR, password, SMS)
+        so the credentials survive across CLI invocations (each CLI call
+        starts a new process that re-reads this file).
+
+        Delegates to self.auth.save_to_file() which handles makedirs,
+        0600 permissions, and fd-handover error handling.
+        """
+        if not self.auth.is_authenticated:
+            return
+        filepath = os.path.expanduser("~/.hermes/bilibili-credentials.json")
+        self.auth.save_to_file(filepath)

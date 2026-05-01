@@ -45,6 +45,7 @@ class BilibiliPublisher:
         no_reprint: int = 1,
         open_elec: int = 0,
         delay_time: Optional[int] = None,
+        _edit_bvid: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not os.path.exists(file_path):
             return {"success": False, "message": f"File not found: {file_path}"}
@@ -88,6 +89,10 @@ class BilibiliPublisher:
             uploader = VideoUploader(
                 pages=[page], meta=meta, credential=self._cred()
             )
+            # Bug 2: When editing, set existing_bvid so the uploader targets
+            # the existing video rather than creating a new submission.
+            if _edit_bvid:
+                uploader.existing_bvid = _edit_bvid
             result = await uploader.start()
         except Exception as e:  # noqa: BLE001
             return {"success": False, "message": str(e)}
@@ -161,7 +166,10 @@ class BilibiliPublisher:
         cover_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         try:
-            ts = int(datetime.fromisoformat(schedule_time).timestamp())
+            # Bug 9: Python 3.9's fromisoformat doesn't accept 'Z' suffix.
+            # Normalize by replacing Z with +00:00.
+            normalized = schedule_time.replace("Z", "+00:00")
+            ts = int(datetime.fromisoformat(normalized).timestamp())
         except Exception as e:  # noqa: BLE001
             return {"success": False, "message": f"Invalid schedule_time: {e}"}
         return await self._upload_impl(
@@ -186,6 +194,8 @@ class BilibiliPublisher:
         # The library's editing flow re-uses VideoUploader with a bvid set.
         # It still requires a source file (or use existing parts). We return
         # an explicit message if file_path is not provided.
+        if not bvid:
+            return {"success": False, "message": "edit requires a bvid parameter"}
         if not file_path:
             return {
                 "success": False,
@@ -194,13 +204,23 @@ class BilibiliPublisher:
                     "Pure metadata edit is not supported by this skill."
                 ),
             }
+        # Bug 2 fix: pass bvid through so VideoUploader edits the existing
+        # video instead of creating a new one.
+        # Bug 8 fix: never use bvid as fallback title — require explicit title.
+        if not title:
+            return {
+                "success": False,
+                "message": "edit requires an explicit title (bvid is not a valid title).",
+            }
         return await self._upload_impl(
             file_path=file_path,
-            title=title or bvid,
+            title=title,
             description=description or "",
             tags=tags,
             category="171",
             cover_path=cover_path,
+            # Pass bvid so the uploader targets the existing video
+            _edit_bvid=bvid,
         )
 
     async def execute(self, action: str, **kwargs) -> Dict[str, Any]:

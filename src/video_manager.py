@@ -174,6 +174,11 @@ class VideoManager:
 
                     info = await get_self_info(self._cred())
                     target_uid = info.get("mid")
+                    if target_uid is None:
+                        return {
+                            "success": False,
+                            "message": "Cannot determine uid: dedeuserid not set and self_info API returned no mid",
+                        }
             data = await fl.get_video_favorite_list(uid=int(target_uid), credential=self._cred())
         except Exception as e:  # noqa: BLE001
             return {"success": False, "message": str(e)}

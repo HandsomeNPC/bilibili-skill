@@ -17,8 +17,6 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-import httpx
-
 from .auth import BilibiliAuth
 from .utils import (
     DEFAULT_HEADERS,
@@ -121,11 +119,20 @@ class SubtitleDownloader:
         if isinstance(sub_meta, dict):
             subtitles = sub_meta.get("subtitles") or sub_meta.get("subtitle") or []
 
+        # Bug 17 fix: exact match first, then prefix match with full language code.
         chosen = None
         for s in subtitles:
-            if (s.get("lan") or "").lower().startswith(language.lower().split("-")[0]):
+            lan = (s.get("lan") or "").lower()
+            if lan == language.lower():
                 chosen = s
                 break
+        if chosen is None:
+            lang_prefix = language.lower().split("-")[0]
+            for s in subtitles:
+                lan = (s.get("lan") or "").lower()
+                if lan.startswith(lang_prefix + "-") or lan == lang_prefix:
+                    chosen = s
+                    break
         if chosen is None and subtitles:
             chosen = subtitles[0]
 
@@ -134,6 +141,7 @@ class SubtitleDownloader:
             if sub_url.startswith("//"):
                 sub_url = "https:" + sub_url
             try:
+                import httpx  # Bug 13: lazy import — only needed for CC download
                 async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=30.0) as client:
                     resp = await client.get(sub_url)
                     resp.raise_for_status()
@@ -236,6 +244,7 @@ class SubtitleDownloader:
 
     async def _fallback_whisper(self, video, info, out_dir, base) -> Dict[str, Any]:
         """Use faster-whisper to transcribe the video's audio track."""
+        import asyncio
         from faster_whisper import WhisperModel
 
         if self.downloader is None:
@@ -253,11 +262,15 @@ class SubtitleDownloader:
             return {"success": False, "message": "Audio file missing after download"}
 
         model = WhisperModel("base", device="cpu", compute_type="int8")
-        segments, _ = model.transcribe(audio_path)
-        entries = [
-            {"from": s.start, "to": s.end, "content": s.text.strip()}
-            for s in segments
-        ]
+        # Bug 3 fix: Whisper transcription is CPU-bound and blocks the
+        # asyncio event loop for minutes. Run it in a thread pool instead.
+        def _transcribe():
+            segments, _ = model.transcribe(audio_path)
+            return [
+                {"from": s.start, "to": s.end, "content": s.text.strip()}
+                for s in segments
+            ]
+        entries = await asyncio.to_thread(_transcribe)
         dest = os.path.join(out_dir, sanitize_filename(f"{base}_transcribed.srt"))
         _write_subtitle(entries, dest, "srt")
         return {"success": True, "filepath": dest, "entries": len(entries)}
@@ -303,7 +316,8 @@ def _fmt_ts(seconds: float, sep: str = ",") -> str:
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     secs = int(seconds % 60)
-    millis = int(round((seconds - int(seconds)) * 1000))
+    # Bug 15 fix: round() can produce 1000ms; clamp to 999.
+    millis = min(999, int(round((seconds - int(seconds)) * 1000)))
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
 
 
@@ -345,8 +359,16 @@ def _write_subtitle(entries: List[Dict[str, Any]], dest: str, ext: str) -> None:
 
 def _parse_ts(ts: str) -> float:
     ts = ts.strip().replace(",", ".")
-    h, m, rest = ts.split(":")
-    return int(h) * 3600 + int(m) * 60 + float(rest)
+    parts = ts.split(":")
+    # Bug 16 fix: support both HH:MM:SS.ms and MM:SS.ms formats.
+    if len(parts) == 3:
+        h, m, rest = parts
+        return int(h) * 3600 + int(m) * 60 + float(rest)
+    elif len(parts) == 2:
+        m, rest = parts
+        return int(m) * 60 + float(rest)
+    else:
+        return float(ts)
 
 
 def _read_subtitle(path: str) -> List[Dict[str, Any]]:

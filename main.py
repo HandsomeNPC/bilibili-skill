@@ -17,6 +17,7 @@ integrates:
 
 import asyncio
 import json
+import os
 import sys
 from typing import Any, Dict, Optional
 
@@ -189,9 +190,20 @@ async def main():
 
     skill_name = sys.argv[1]
     action = sys.argv[2]
-    params = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    params_raw = sys.argv[3] if len(sys.argv) > 3 else "{}"
+    try:
+        params = json.loads(params_raw)
+    except json.JSONDecodeError as e:
+        print(f"Error: Invalid JSON in arguments: {e}")
+        print(f"  Raw input: {params_raw}")
+        print(f"  Expected format: '{{\"key\": \"value\"}}'")
+        sys.exit(1)
 
-    app = BilibiliAllInOne()
+    # Auto-load credentials from ~/.hermes/bilibili-credentials.json if it exists
+    cred_file = os.path.expanduser("~/.hermes/bilibili-credentials.json")
+    credential_file = cred_file if os.path.exists(cred_file) else None
+
+    app = BilibiliAllInOne(credential_file=credential_file)
     result = await app.execute(skill_name=skill_name, action=action, **params)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 

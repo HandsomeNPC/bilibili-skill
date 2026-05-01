@@ -120,6 +120,8 @@ class CommentOps:
         if err:
             return err
         target = url if url is not None else oid
+        if target is None:
+            return {"success": False, "message": "Either url or oid must be provided"}
         try:
             from bilibili_api.comment import Comment
 
@@ -142,6 +144,8 @@ class CommentOps:
         if err:
             return err
         target = url if url is not None else oid
+        if target is None:
+            return {"success": False, "message": "Either url or oid must be provided"}
         try:
             from bilibili_api.comment import Comment
 
@@ -164,6 +168,8 @@ class CommentOps:
         if err:
             return err
         target = url if url is not None else oid
+        if target is None:
+            return {"success": False, "message": "Either url or oid must be provided"}
         try:
             from bilibili_api.comment import Comment
 
@@ -185,6 +191,8 @@ class CommentOps:
         if err:
             return err
         target = url if url is not None else oid
+        if target is None:
+            return {"success": False, "message": "Either url or oid must be provided"}
         try:
             from bilibili_api.comment import Comment
 
@@ -208,6 +216,8 @@ class CommentOps:
         if err:
             return err
         target = url if url is not None else oid
+        if target is None:
+            return {"success": False, "message": "Either url or oid must be provided"}
         try:
             from bilibili_api.comment import Comment, ReportReason
 

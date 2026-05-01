@@ -96,7 +96,7 @@ class BilibiliDownloader:
         url: str,
         quality: str = "1080p",
         output_dir: Optional[str] = None,
-        format: str = "mp4",
+        fmt: str = "mp4",
         page: int = 1,
     ) -> Dict[str, Any]:
         """Download a single video part.
@@ -143,7 +143,7 @@ class BilibiliDownloader:
                     audios, key=lambda a: a.get("bandwidth") or 0, default=None
                 ) if audios else None
 
-                if format == "mp3":
+                if fmt == "mp3":
                     if not audio_choice:
                         return {"success": False, "message": "No audio stream available"}
                     audio_path = os.path.join(out, base + ".m4a")
@@ -171,16 +171,21 @@ class BilibiliDownloader:
 
                 merged = os.path.join(out, base + ".mp4")
                 merge_ok = await _try_ffmpeg_merge(v_path, a_path, merged)
-                return {
+                # Bug 12 fix: only include file paths that actually exist
+                result = {
                     "success": True,
                     "bvid": video.get_bvid(),
                     "format": "mp4" if merge_ok else "m4s",
                     "quality_qn_requested": target_qn,
                     "quality_qn_served": video_choice.get("id") if video_choice else None,
-                    "video_path": v_path,
-                    "audio_path": a_path,
-                    "merged_path": merged if merge_ok else None,
                 }
+                if os.path.exists(v_path):
+                    result["video_path"] = v_path
+                if os.path.exists(a_path):
+                    result["audio_path"] = a_path
+                if merge_ok and os.path.exists(merged):
+                    result["merged_path"] = merged
+                return result
 
             if isinstance(data, dict) and "durl" in data and data["durl"]:
                 ext = "flv" if str(data.get("format", "")).startswith("flv") else "mp4"
@@ -203,12 +208,12 @@ class BilibiliDownloader:
         urls: List[str],
         quality: str = "1080p",
         output_dir: Optional[str] = None,
-        format: str = "mp4",
+        fmt: str = "mp4",
     ) -> Dict[str, Any]:
         results = []
         for u in urls or []:
             results.append(await self.download(
-                url=u, quality=quality, output_dir=output_dir, format=format
+                url=u, quality=quality, output_dir=output_dir, fmt=fmt
             ))
         succeeded = sum(1 for r in results if r.get("success"))
         return {
