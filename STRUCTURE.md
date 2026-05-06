@@ -6,7 +6,7 @@ bilibili-skills
 ├── README.md             # 项目 README（中文）
 ├── LICENSE               # MIT License
 ├── requirements.txt      # Python 依赖
-├── main.py               # CLI 入口 & BilibiliAllInOne 统一接口
+├── main.py               # CLI 入口 & BilibiliSkills 统一接口
 ├── src/
 │   ├── __init__.py       # 包导出
 │   ├── auth.py           # 凭证容器 + Credential 工厂

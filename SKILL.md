@@ -19,7 +19,7 @@ tags:
   - video-publish
 author: wscats
 license: MIT
-homepage: https://github.com/wscats/bilibili-all-in-one
+homepage: https://github.com/wscats/bilibili-skills
 entry_point: main.py
 install: pip3 install -r requirements.txt
 ---

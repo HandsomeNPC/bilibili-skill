@@ -1,4 +1,4 @@
-"""Bilibili All-in-One Skill — Main Entry Point.
+"""Bilibili Skills — Main Entry Point.
 
 A comprehensive Bilibili toolkit (powered by bilibili-api-python) that
 integrates:
@@ -35,7 +35,7 @@ from src.message_ops import MessageOps
 from src.data_ops import DataOps
 
 
-class BilibiliAllInOne:
+class BilibiliSkills:
     """Unified interface for all Bilibili skill capabilities."""
 
     def __init__(
@@ -203,7 +203,7 @@ async def main():
     cred_file = os.path.expanduser("~/.hermes/bilibili-credentials.json")
     credential_file = cred_file if os.path.exists(cred_file) else None
 
-    app = BilibiliAllInOne(credential_file=credential_file)
+    app = BilibiliSkills(credential_file=credential_file)
     result = await app.execute(skill_name=skill_name, action=action, **params)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 

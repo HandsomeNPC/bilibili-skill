@@ -4,7 +4,7 @@ This file provides guidance to Claude (claude.ai/code) when working with code in
 
 ## Project Overview
 
-`bilibili-all-in-one` is a Python skill that packages eleven Bilibili capabilities behind one unified async interface:
+`bilibili-skills` is a Python skill that packages eleven Bilibili capabilities behind one unified async interface:
 
 - **Public / read-only**: hot monitor, downloader, watcher, subtitle, player
 - **Write / authenticated**: publisher, video manager, comment ops, message ops, data ops
@@ -45,14 +45,14 @@ There is **no test suite, no linter config, and no build step** in this repo. `S
 ### Quick smoke check
 Validate that the package imports and the dispatcher resolves a no-auth action:
 ```bash
-python -c "import asyncio; from main import BilibiliAllInOne; print(asyncio.run(BilibiliAllInOne().execute('hot_monitor', 'get_hot', page_size=1)))"
+python -c "import asyncio; from main import BilibiliSkills; print(asyncio.run(BilibiliSkills().execute('hot_monitor', 'get_hot', page_size=1)))"
 ```
 
 ## Architecture
 
 ### Two-layer dispatch
-1. **`main.py :: BilibiliAllInOne`** is a thin façade that constructs a single shared `BilibiliAuth` and instantiates the eleven module classes with it. It exposes `async execute(skill_name, action, **kwargs)` that resolves `skill_name` via `skill_map` and forwards the call.
-2. **Each module class** (in `src/<module>.py`) implements its own `async execute(action, **kwargs)` method that uses `inspect.signature` to filter kwargs and dispatches to per-action coroutines. Adding a new action = add a method on the module class **and** a branch in that module's `execute`. Adding a new module = create the class, register it in `BilibiliAllInOne.__init__`, and add aliases to `skill_map`.
+1. **`main.py :: BilibiliSkills`** is a thin façade that constructs a single shared `BilibiliAuth` and instantiates the eleven module classes with it. It exposes `async execute(skill_name, action, **kwargs)` that resolves `skill_name` via `skill_map` and forwards the call.
+2. **Each module class** (in `src/<module>.py`) implements its own `async execute(action, **kwargs)` method that uses `inspect.signature` to filter kwargs and dispatches to per-action coroutines. Adding a new action = add a method on the module class **and** a branch in that module's `execute`. Adding a new module = create the class, register it in `BilibiliSkills.__init__`, and add aliases to `skill_map`.
 
 All actions return a dict shaped `{"success": True, ...}` or `{"success": False, "message": "..."}`. Preserve this contract. Errors from `bilibili-api-python` (e.g. `ResponseCodeException`, `CredentialNoSessdataException`) must be caught inside the action method and converted to `success: False` — never leak raw exceptions to the caller.
 
@@ -101,7 +101,7 @@ CC subtitle missing → faster-whisper transcription on downloaded audio
 ```
 Both fallbacks are returned together under `result["transcription"]` and `result["danmaku"]`. `faster-whisper` is imported lazily inside the fallback so it stays an optional dependency.
 
-`BilibiliPublisher` is lazy-initialized via the `publisher` `@property` on `BilibiliAllInOne` because its `__init__` hard-raises `ValueError` when credentials are absent. All other auth-required modules (`video_manager`, `comment_ops`, `message_ops`, `data_ops`, `login`) are constructed eagerly and validate auth per-action, returning structured errors rather than raising.
+`BilibiliPublisher` is lazy-initialized via the `publisher` `@property` on `BilibiliSkills` because its `__init__` hard-raises `ValueError` when credentials are absent. All other auth-required modules (`video_manager`, `comment_ops`, `message_ops`, `data_ops`, `login`) are constructed eagerly and validate auth per-action, returning structured errors rather than raising.
 
 ### `src/utils.py` is for helpers only
 **There are no API URL constants or HTTP primitives here anymore.** Modules must call `bilibili-api-python` directly. Helpers that remain:
@@ -133,7 +133,7 @@ This is asserted in both `skill.json` (`permissions.network.allowed_domains`) an
 
 ### Skill manifest coupling
 `skill.json` declares the public action surface (each skill's `parameters.action` enum) and the `files` list. When you add/remove actions or modules, update **all four** of:
-- `main.py` (`skill_map`, `BilibiliAllInOne.__init__`)
+- `main.py` (`skill_map`, `BilibiliSkills.__init__`)
 - The owning module's `execute` dispatch
 - `skill.json` (`skills[].parameters` and `files`)
 - `SKILL.md` and `README.md` action tables

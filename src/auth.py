@@ -1,4 +1,4 @@
-"""Credential container for the Bilibili All-in-One skill.
+"""Credential container for the Bilibili Skills skill.
 
 This module centralizes Bilibili session credentials. All API calls run
 through `bilibili-api-python`, so `BilibiliAuth` mainly acts as:

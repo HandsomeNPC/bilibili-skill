@@ -1,6 +1,6 @@
 
 <p align="center">
-  <h1 align="center">🎬 Bilibili All-in-One</h1>
+  <h1 align="center">🎬 Bilibili Skills</h1>
   <p align="center">一站式 B站工具箱 — 热门监控 · 视频下载 · 数据追踪 · 字幕提取 · 视频播放 · 投稿发布</p>
 </p>
 
@@ -15,7 +15,7 @@
 
 ## 📖 简介
 
-**Bilibili All-in-One** 是一个综合性的 B站工具包，将 6 个独立的 B站技能整合为一个统一的 Skill，提供从热门监控到视频投稿的全链路能力。
+**Bilibili Skills** 是一个综合性的 B站工具包，将 6 个独立的 B站技能整合为一个统一的 Skill，提供从热门监控到视频投稿的全链路能力。
 
 支持作为 **AI Agent 技能**、**命令行工具** 或 **Python 库** 使用。
 
@@ -40,8 +40,8 @@
 ### 安装依赖
 
 ```bash
-git clone https://github.com/wscats/bilibili-all-in-one.git
-cd bilibili-all-in-one
+git clone https://github.com/wscats/bilibili-skills.git
+cd bilibili-skills
 pip install -r requirements.txt
 ```
 
@@ -49,9 +49,9 @@ pip install -r requirements.txt
 
 ```python
 import asyncio
-from main import BilibiliAllInOne
+from main import BilibiliSkills
 
-app = BilibiliAllInOne()
+app = BilibiliSkills()
 
 async def main():
     # 获取 B站热门视频
@@ -88,7 +88,7 @@ export BILIBILI_BUVID3="你的_buvid3"
 ### 方式三：代码直接传入
 
 ```python
-app = BilibiliAllInOne(
+app = BilibiliSkills(
     sessdata="你的_sessdata",
     bili_jct="你的_bili_jct",
     buvid3="你的_buvid3",
@@ -106,7 +106,7 @@ export BILIBILI_PERSIST=1
 
 ```python
 # 或通过代码启用
-app = BilibiliAllInOne(persist=True)
+app = BilibiliSkills(persist=True)
 
 # 运行时切换：启用持久化
 app.auth.persist = True
@@ -136,9 +136,9 @@ python main.py <模块名> <操作> [参数JSON]
 
 ```python
 import asyncio
-from main import BilibiliAllInOne
+from main import BilibiliSkills
 
-app = BilibiliAllInOne()
+app = BilibiliSkills()
 result = asyncio.run(app.execute("模块名", "操作", 参数=值))
 ```
 
@@ -385,12 +385,12 @@ python main.py publisher edit '{"bvid": "BV1xx411c7mD", "file_path": "./video.mp
 
 ```python
 # Python API（需要认证）
-app = BilibiliAllInOne(sessdata="xxx", bili_jct="xxx", buvid3="xxx")
+app = BilibiliSkills(sessdata="xxx", bili_jct="xxx", buvid3="xxx")
 
 result = await app.execute("publisher", "upload",
     file_path="./video.mp4",
     title="我的视频",
-    description="通过 bilibili-all-in-one 发布",
+    description="通过 bilibili-skills 发布",
     tags=["python", "bilibili"],
 )
 
@@ -441,13 +441,13 @@ result = await app.execute("publisher", "edit",
 ## 📁 项目结构
 
 ```
-bilibili-all-in-one/
+bilibili-skills/
 ├── skill.json                      # Skill 配置与参数 Schema
 ├── skill.md                        # Skill 英文文档
 ├── README.md                       # 中文说明文档（本文件）
 ├── LICENSE                         # MIT 许可证
 ├── requirements.txt                # Python 依赖
-├── main.py                         # 入口文件，统一的 BilibiliAllInOne 类
+├── main.py                         # 入口文件，统一的 BilibiliSkills 类
 └── src/
     ├── __init__.py                 # 包导出
     ├── auth.py                     # 认证与凭据管理

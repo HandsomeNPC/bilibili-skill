@@ -1,4 +1,4 @@
-"""Shared utility functions for the Bilibili All-in-One skill.
+"""Shared utility functions for the Bilibili Skills skill.
 
 All API calls are delegated to the bilibili-api-python library.
 This module only retains pure helper functions (URL parsing, formatting,
